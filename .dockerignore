@@ -1,0 +1,8 @@
+.env
+.env.*
+.gradle/
+.kotlin/
+bin/
+build/
+.git/
+*.log
