@@ -24,6 +24,10 @@ fun Route.authRoutes(controller: AuthController) {
             controller.me(call)
         }
 
+        post("/avatar") {
+            controller.uploadAvatar(call)
+        }
+
         post("/logout") {
             controller.logout(call)
         }

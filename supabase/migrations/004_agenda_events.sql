@@ -10,7 +10,7 @@ create table if not exists public.agenda_events (
     title text not null check (char_length(trim(title)) >= 1 and char_length(title) <= 160),
     description text,
     location text,
-    category text not null default 'OTHER' check (category in ('EXAM', 'MEETING', 'ASSIGNMENT', 'REVIEW', 'OTHER')),
+    category text not null default 'OTHER' check (category in ('EXAM', 'MEETING', 'ASSIGNMENT', 'REVIEW', 'APPOINTMENT', 'OTHER')),
     starts_at timestamptz not null,
     ends_at timestamptz,
     all_day boolean not null default false,
