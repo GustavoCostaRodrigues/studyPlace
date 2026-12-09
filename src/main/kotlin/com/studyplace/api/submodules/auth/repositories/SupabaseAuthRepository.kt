@@ -13,6 +13,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
+import io.ktor.client.request.patch
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
@@ -20,14 +21,18 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.ByteArrayContent
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.util.UUID
 
 class SupabaseAuthRepository(
     private val httpClient: HttpClient,
@@ -177,6 +182,90 @@ class SupabaseAuthRepository(
             ?: userPayload.toUserProfileDto()
     }
 
+    override suspend fun uploadAvatar(
+        accessToken: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+    ): UserProfileDto {
+        val currentUser = getCurrentUser(accessToken)
+        val cleanMime = mimeType
+            .substringBefore(';')
+            .trim()
+            .lowercase()
+            .let { if (it == "image/jpg") "image/jpeg" else it }
+            .takeIf { it.startsWith("image/") }
+            ?: "image/jpeg"
+
+        val ext = fileName.substringAfterLast('.', "")
+            .lowercase()
+            .filter { it.isLetterOrDigit() }
+            .takeIf { it in setOf("png", "jpg", "jpeg", "webp") }
+            ?: when (cleanMime) {
+                "image/png" -> "png"
+                "image/webp" -> "webp"
+                else -> "jpg"
+            }
+
+        val storagePath = "${currentUser.authUserId}/profile/avatar_${UUID.randomUUID()}.$ext"
+        val parsedContentType = runCatching { ContentType.parse(cleanMime) }
+            .getOrDefault(ContentType.Image.JPEG)
+        val uploadResponse = executeSafely {
+            httpClient.post("${config.storageBaseUrl}/object/$AVATAR_BUCKET/$storagePath") {
+                header("apikey", config.anonKey)
+                header(HttpHeaders.Authorization, "Bearer $accessToken")
+                header("x-upsert", "true")
+                setBody(ByteArrayContent(bytes, parsedContentType))
+            }
+        }
+        if (!uploadResponse.status.isSuccess()) {
+            if (uploadResponse.status == HttpStatusCode.Unauthorized) {
+                throw UnauthorizedException("Sessao expirada. Faca login novamente.")
+            }
+            throw UpstreamServiceException(
+                "Nao foi possivel enviar a foto de perfil para o armazenamento (HTTP ${uploadResponse.status.value}).",
+            )
+        }
+
+        val storedRef = "$STORAGE_REF_PREFIX$AVATAR_BUCKET/$storagePath"
+        val updateResponse = executeSafely {
+            httpClient.patch("${config.restBaseUrl}/profiles") {
+                header("apikey", config.anonKey)
+                header(HttpHeaders.Authorization, "Bearer $accessToken")
+                header("Prefer", "return=representation")
+                parameter("auth_user_id", "eq.${currentUser.authUserId}")
+                contentType(ContentType.Application.Json)
+                setBody(buildJsonObject { put("avatar_url", storedRef) })
+            }
+        }
+        if (!updateResponse.status.isSuccess()) {
+            if (updateResponse.status == HttpStatusCode.Unauthorized) {
+                throw UnauthorizedException("Sessao expirada. Faca login novamente.")
+            }
+            throw UpstreamServiceException(
+                "Nao foi possivel salvar a foto no seu perfil (HTTP ${updateResponse.status.value}).",
+            )
+        }
+
+        val updatedRow = runCatching {
+            json.decodeFromString<List<SupabaseProfileRow>>(updateResponse.bodyAsText()).firstOrNull()
+        }.getOrNull()
+
+        val signedUrl = resolveAvatarUrl(accessToken, storedRef)
+        return if (updatedRow != null) {
+            UserProfileDto(
+                id = updatedRow.id,
+                authUserId = updatedRow.authUserId,
+                name = updatedRow.fullName,
+                email = updatedRow.email,
+                role = updatedRow.role,
+                avatarUrl = signedUrl,
+            )
+        } else {
+            currentUser.copy(avatarUrl = signedUrl)
+        }
+    }
+
     override suspend fun logout(accessToken: String) {
         val response = executeSafely {
             httpClient.post("${config.authBaseUrl}/logout") {
@@ -209,10 +298,43 @@ class SupabaseAuthRepository(
                     name = row.fullName,
                     email = row.email,
                     role = row.role,
-                    avatarUrl = row.avatarUrl,
+                    avatarUrl = resolveAvatarUrl(accessToken, row.avatarUrl),
                 )
             }
         }.getOrNull()
+    }
+
+    private suspend fun resolveAvatarUrl(accessToken: String, rawAvatarUrl: String?): String? {
+        val clean = rawAvatarUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (!clean.startsWith(STORAGE_REF_PREFIX)) return clean
+        val withoutPrefix = clean.removePrefix(STORAGE_REF_PREFIX)
+        val slash = withoutPrefix.indexOf('/')
+        if (slash <= 0 || slash >= withoutPrefix.lastIndex) return null
+        val bucket = withoutPrefix.substring(0, slash)
+        val path = withoutPrefix.substring(slash + 1)
+
+        return runCatching {
+            val res = httpClient.post("${config.storageBaseUrl}/object/sign/$bucket/$path") {
+                header("apikey", config.anonKey)
+                header(HttpHeaders.Authorization, "Bearer $accessToken")
+                contentType(ContentType.Application.Json)
+                setBody(buildJsonObject { put("expiresIn", 86_400) })
+            }
+            if (!res.status.isSuccess()) return@runCatching null
+            val body = json.decodeFromString<SignedUrlResponse>(res.bodyAsText())
+            val signed = body.signedUrl ?: body.signedURL ?: return@runCatching null
+            when {
+                signed.startsWith("http://") || signed.startsWith("https://") -> signed
+                signed.startsWith("/storage/v1") -> "${config.url}$signed"
+                signed.startsWith("/") -> "${config.storageBaseUrl}$signed"
+                else -> "${config.storageBaseUrl}/$signed"
+            }
+        }.getOrNull()
+    }
+
+    private companion object {
+        const val AVATAR_BUCKET = "study-attachments"
+        const val STORAGE_REF_PREFIX = "storage://"
     }
 
     private suspend fun executeSafely(block: suspend () -> HttpResponse): HttpResponse {
@@ -363,6 +485,12 @@ private data class SupabaseProfileRow(
     val email: String,
     val role: String = "student",
     @SerialName("avatar_url") val avatarUrl: String? = null,
+)
+
+@Serializable
+private data class SignedUrlResponse(
+    @SerialName("signedURL") val signedURL: String? = null,
+    @SerialName("signedUrl") val signedUrl: String? = null,
 )
 
 @Serializable

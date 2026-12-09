@@ -126,7 +126,7 @@ class AgendaService(
     }
 
     private companion object {
-        val VALID_CATEGORIES = setOf("EXAM", "MEETING", "ASSIGNMENT", "REVIEW", "OTHER")
+        val VALID_CATEGORIES = setOf("EXAM", "MEETING", "ASSIGNMENT", "REVIEW", "APPOINTMENT", "OTHER")
         const val MAX_REMINDER_MINUTES = 43_200 // 30 dias
         const val MAX_REMINDERS_PER_EVENT = 5
     }

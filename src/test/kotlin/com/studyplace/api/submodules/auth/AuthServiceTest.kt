@@ -50,6 +50,13 @@ class AuthServiceTest {
         override suspend fun getCurrentUser(accessToken: String): UserProfileDto =
             UserProfileDto(id = 1L, authUserId = "00000000-0000-0000-0000-000000000001", name = "Maria Silva", email = "maria@studyplace.com")
 
+        override suspend fun uploadAvatar(
+            accessToken: String,
+            fileName: String,
+            mimeType: String,
+            bytes: ByteArray,
+        ): UserProfileDto = getCurrentUser(accessToken).copy(avatarUrl = "https://example.com/$fileName")
+
         override suspend fun logout(accessToken: String) = Unit
     }
 

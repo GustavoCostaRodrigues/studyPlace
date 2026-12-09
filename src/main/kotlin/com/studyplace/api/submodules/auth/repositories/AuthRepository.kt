@@ -8,5 +8,11 @@ interface AuthRepository {
     suspend fun login(email: String, password: String): AuthResponse
     suspend fun refreshSession(refreshToken: String): AuthResponse
     suspend fun getCurrentUser(accessToken: String): UserProfileDto
+    suspend fun uploadAvatar(
+        accessToken: String,
+        fileName: String,
+        mimeType: String,
+        bytes: ByteArray,
+    ): UserProfileDto
     suspend fun logout(accessToken: String)
 }
