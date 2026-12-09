@@ -13,6 +13,8 @@ import com.studyplace.api.submodules.chapters.ChaptersModule
 import com.studyplace.api.submodules.chapters.repositories.SupabaseChapterRepository
 import com.studyplace.api.submodules.lessons.LessonsModule
 import com.studyplace.api.submodules.lessons.repositories.SupabaseLessonRepository
+import com.studyplace.api.submodules.library.LibraryModule
+import com.studyplace.api.submodules.library.repositories.SupabaseLibraryAnnotationRepository
 import com.studyplace.api.submodules.sessions.SessionsModule
 import com.studyplace.api.submodules.sessions.repositories.SupabaseStudySessionRepository
 import com.studyplace.api.submodules.subjects.SubjectsModule
@@ -41,6 +43,7 @@ fun Application.registerModules(
     val attachmentRepository = SupabaseAttachmentRepository(httpClient, config.supabase)
     val sessionRepository = SupabaseStudySessionRepository(httpClient, config.supabase)
     val agendaRepository = SupabaseAgendaEventRepository(httpClient, config.supabase)
+    val libraryAnnotationRepository = SupabaseLibraryAnnotationRepository(httpClient, config.supabase)
 
     val authModule = AuthModule.create(
         config = config,
@@ -75,6 +78,10 @@ fun Application.registerModules(
         authResolver = authResolver,
         repository = agendaRepository,
     )
+    val libraryModule = LibraryModule.create(
+        authResolver = authResolver,
+        repository = libraryAnnotationRepository,
+    )
 
     routing {
         get("/health") {
@@ -96,6 +103,7 @@ fun Application.registerModules(
             attachmentsModule.registerRoutes(this)
             sessionsModule.registerRoutes(this)
             agendaModule.registerRoutes(this)
+            libraryModule.registerRoutes(this)
         }
     }
 }
