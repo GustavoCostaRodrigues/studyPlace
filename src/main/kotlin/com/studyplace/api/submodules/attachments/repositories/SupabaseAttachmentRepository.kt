@@ -17,8 +17,12 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.UUID
@@ -45,7 +49,7 @@ class SupabaseAttachmentRepository(
             throw UpstreamServiceException("Nao foi possivel listar os anexos da materia.")
         }
         val rows = json.decodeFromString<List<AttachmentRow>>(response.bodyAsText())
-        return rows.map { row -> row.toDto(signedUrl = signPathOrNull(auth, row.storageBucket, row.storagePath)) }
+        return attachSignedUrlsBatch(auth, rows)
     }
 
     override suspend fun listByLesson(auth: AuthenticatedContext, lessonId: Long): List<AttachmentDto> {
@@ -63,7 +67,26 @@ class SupabaseAttachmentRepository(
             throw UpstreamServiceException("Nao foi possivel listar os anexos da aula.")
         }
         val rows = json.decodeFromString<List<AttachmentRow>>(response.bodyAsText())
-        return rows.map { row -> row.toDto(signedUrl = signPathOrNull(auth, row.storageBucket, row.storagePath)) }
+        return attachSignedUrlsBatch(auth, rows)
+    }
+
+    override suspend fun listByIds(auth: AuthenticatedContext, ids: Set<Long>): List<AttachmentDto> {
+        if (ids.isEmpty()) return emptyList()
+        val idFilter = ids.joinToString(",", prefix = "in.(", postfix = ")")
+        val response = httpClient.get("${config.restBaseUrl}/study_attachments") {
+            header("apikey", config.anonKey)
+            header(HttpHeaders.Authorization, "Bearer ${auth.accessToken}")
+            parameter("id", idFilter)
+            parameter(
+                "select",
+                "id,subject_id,chapter_id,lesson_id,media_type,file_name,mime_type,size_bytes,duration_seconds,storage_bucket,storage_path,created_at",
+            )
+        }
+        if (!response.status.isSuccess()) {
+            throw UpstreamServiceException("Nao foi possivel consultar os anexos da aula.")
+        }
+        val rows = json.decodeFromString<List<AttachmentRow>>(response.bodyAsText())
+        return attachSignedUrlsBatch(auth, rows)
     }
 
     override suspend fun findById(auth: AuthenticatedContext, attachmentId: Long): AttachmentDto? {
@@ -161,6 +184,85 @@ class SupabaseAttachmentRepository(
         return json.decodeFromString<List<AttachmentRow>>(response.bodyAsText()).firstOrNull()
     }
 
+    /**
+     * Assina múltiplos objetos do Supabase Storage em 1 única requisição em lote por bucket
+     * (elimina o gargalo N+1 sequencial mantendo o mesmo JWT do usuário e as políticas RLS).
+     */
+    private suspend fun attachSignedUrlsBatch(
+        auth: AuthenticatedContext,
+        rows: List<AttachmentRow>,
+        expiresInSeconds: Int = 3600,
+    ): List<AttachmentDto> {
+        if (rows.isEmpty()) return emptyList()
+        if (rows.size == 1) {
+            val single = rows.first()
+            return listOf(single.toDto(signedUrl = signPathOrNull(auth, single.storageBucket, single.storagePath, expiresInSeconds)))
+        }
+
+        val signedByBucketAndPath = coroutineScope {
+            rows.groupBy { it.storageBucket }.map { (bucket, bucketRows) ->
+                async {
+                    val paths = bucketRows.map { it.storagePath }.distinct()
+                    val batchMap = signPathsBatchOrNull(auth, bucket, paths, expiresInSeconds)
+                    if (batchMap != null) {
+                        bucket to batchMap
+                    } else {
+                        // Fallback paralelo caso a API batch não retorne 200
+                        val parallelMap = paths.map { path ->
+                            async { path to signPathOrNull(auth, bucket, path, expiresInSeconds) }
+                        }.awaitAll().mapNotNull { (path, url) -> url?.let { path to it } }.toMap()
+                        bucket to parallelMap
+                    }
+                }
+            }.awaitAll().toMap()
+        }
+
+        return rows.map { row ->
+            val url = signedByBucketAndPath[row.storageBucket]?.get(row.storagePath)
+            row.toDto(signedUrl = url)
+        }
+    }
+
+    private suspend fun signPathsBatchOrNull(
+        auth: AuthenticatedContext,
+        bucket: String,
+        paths: List<String>,
+        expiresInSeconds: Int = 3600,
+    ): Map<String, String>? = runCatching {
+        val response = httpClient.post("${config.storageBaseUrl}/object/sign/$bucket") {
+            header("apikey", config.anonKey)
+            header(HttpHeaders.Authorization, "Bearer ${auth.accessToken}")
+            contentType(ContentType.Application.Json)
+            setBody(
+                buildJsonObject {
+                    put("expiresIn", expiresInSeconds)
+                    put(
+                        "paths",
+                        buildJsonArray {
+                            paths.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                        },
+                    )
+                },
+            )
+        }
+        if (!response.status.isSuccess()) return@runCatching null
+        val signedItems = json.decodeFromString<List<BatchSignUrlItem>>(response.bodyAsText())
+        buildMap<String, String> {
+            signedItems.forEach { item ->
+                val path = item.path ?: return@forEach
+                val relative = item.signedUrl ?: return@forEach
+                put(path, normalizeSignedUrl(relative))
+            }
+        }
+    }.getOrNull()
+
+    private fun normalizeSignedUrl(relative: String): String = when {
+        relative.startsWith("http://") || relative.startsWith("https://") -> relative
+        relative.startsWith("/storage/v1/") -> "${config.url}$relative"
+        relative.startsWith("/") -> "${config.storageBaseUrl}$relative"
+        else -> "${config.storageBaseUrl}/$relative"
+    }
+
     private suspend fun signPathOrNull(
         auth: AuthenticatedContext,
         bucket: String,
@@ -178,12 +280,7 @@ class SupabaseAttachmentRepository(
 
             val parsed = json.decodeFromString(SignUrlResponse.serializer(), response.bodyAsText())
             val relative = parsed.signedUrl ?: return@runCatching null
-            when {
-                relative.startsWith("http://") || relative.startsWith("https://") -> relative
-                relative.startsWith("/storage/v1/") -> "${config.url}$relative"
-                relative.startsWith("/") -> "${config.storageBaseUrl}$relative"
-                else -> "${config.storageBaseUrl}/$relative"
-            }
+            normalizeSignedUrl(relative)
         }.getOrNull()
     }
 
@@ -237,4 +334,11 @@ private data class AttachmentRow(
 @Serializable
 private data class SignUrlResponse(
     @SerialName("signedURL") val signedUrl: String? = null,
+)
+
+@Serializable
+private data class BatchSignUrlItem(
+    val path: String? = null,
+    @SerialName("signedURL") val signedUrl: String? = null,
+    val error: String? = null,
 )
