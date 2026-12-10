@@ -12,6 +12,8 @@ import com.studyplace.api.submodules.subjects.schemas.CreateSubjectRequest
 import com.studyplace.api.submodules.subjects.schemas.SubjectDto
 import com.studyplace.api.submodules.subjects.schemas.SubjectTreeResponse
 import com.studyplace.api.submodules.subjects.schemas.UpdateSubjectRequest
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 class SubjectService(
     private val subjectRepository: SubjectRepository,
@@ -22,13 +24,17 @@ class SubjectService(
     suspend fun list(auth: AuthenticatedContext): List<SubjectDto> =
         subjectRepository.list(auth)
 
-    suspend fun getTree(auth: AuthenticatedContext, subjectId: Long): SubjectTreeResponse {
-        val subject = subjectRepository.findById(auth, subjectId)
-            ?: throw NotFoundException("Materia nao encontrada.")
+    suspend fun getTree(auth: AuthenticatedContext, subjectId: Long): SubjectTreeResponse = coroutineScope {
+        val subjectDeferred = async { subjectRepository.findById(auth, subjectId) }
+        val chaptersDeferred = async { chapterRepository.listBySubject(auth, subjectId) }
+        val rawLessonsDeferred = async { lessonRepository.listBySubject(auth, subjectId) }
+        val attachmentsDeferred = async { attachmentRepository.listBySubject(auth, subjectId) }
 
-        val chapters = chapterRepository.listBySubject(auth, subjectId)
-        val rawLessons = lessonRepository.listBySubject(auth, subjectId)
-        val attachments = attachmentRepository.listBySubject(auth, subjectId)
+        val subject = subjectDeferred.await()
+            ?: throw NotFoundException("Materia nao encontrada.")
+        val chapters = chaptersDeferred.await()
+        val rawLessons = rawLessonsDeferred.await()
+        val attachments = attachmentsDeferred.await()
 
         val attachmentsByLesson = attachments
             .filter { it.lessonId != null }
@@ -56,7 +62,7 @@ class SubjectService(
             )
         }
 
-        return SubjectTreeResponse(
+        SubjectTreeResponse(
             subject = subject.copy(
                 chaptersCount = chapters.size,
                 lessonsCount = lessons.size,

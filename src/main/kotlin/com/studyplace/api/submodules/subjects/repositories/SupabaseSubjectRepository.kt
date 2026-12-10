@@ -20,6 +20,8 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
@@ -32,25 +34,39 @@ class SupabaseSubjectRepository(
 
     private val json = SupabaseHttpClientFactory.sharedJson
 
-    override suspend fun list(auth: AuthenticatedContext): List<SubjectDto> {
-        val response = httpClient.get("${config.restBaseUrl}/study_subjects") {
-            header("apikey", config.anonKey)
-            header(HttpHeaders.Authorization, "Bearer ${auth.accessToken}")
-            parameter("select", "id,title,description,color_hex,icon,position,created_at,updated_at")
-            parameter("order", "position.asc,id.asc")
+    override suspend fun list(auth: AuthenticatedContext): List<SubjectDto> = coroutineScope {
+        val subjectsDeferred = async {
+            val response = httpClient.get("${config.restBaseUrl}/study_subjects") {
+                header("apikey", config.anonKey)
+                header(HttpHeaders.Authorization, "Bearer ${auth.accessToken}")
+                parameter("select", "id,title,description,color_hex,icon,position,created_at,updated_at")
+                parameter("order", "position.asc,id.asc")
+            }
+            if (!response.status.isSuccess()) {
+                throw UpstreamServiceException("Nao foi possivel listar as materias.")
+            }
+            json.decodeFromString<List<SubjectRow>>(response.bodyAsText())
         }
-        if (!response.status.isSuccess()) {
-            throw UpstreamServiceException("Nao foi possivel listar as materias.")
+        val chaptersDeferred = async { fetchSubjectIdCounts(auth, "study_chapters") }
+        val lessonStatsDeferred = async { fetchLessonStatsBySubject(auth) }
+        val attachmentsDeferred = async { fetchSubjectIdCounts(auth, "study_attachments") }
+        val studyMinutesDeferred = async { fetchStudyMinutesBySubject(auth) }
+
+        val subjects = subjectsDeferred.await()
+        if (subjects.isEmpty()) {
+            chaptersDeferred.cancel()
+            lessonStatsDeferred.cancel()
+            attachmentsDeferred.cancel()
+            studyMinutesDeferred.cancel()
+            return@coroutineScope emptyList()
         }
-        val subjects = json.decodeFromString<List<SubjectRow>>(response.bodyAsText())
-        if (subjects.isEmpty()) return emptyList()
 
-        val chaptersBySubject = fetchSubjectIdCounts(auth, "study_chapters")
-        val lessonStatsBySubject = fetchLessonStatsBySubject(auth)
-        val attachmentsBySubject = fetchSubjectIdCounts(auth, "study_attachments")
-        val studyMinutesBySubject = fetchStudyMinutesBySubject(auth)
+        val chaptersBySubject = chaptersDeferred.await()
+        val lessonStatsBySubject = lessonStatsDeferred.await()
+        val attachmentsBySubject = attachmentsDeferred.await()
+        val studyMinutesBySubject = studyMinutesDeferred.await()
 
-        return subjects.map { row ->
+        subjects.map { row ->
             val lessonStats = lessonStatsBySubject[row.id]
             row.toDto().copy(
                 chaptersCount = chaptersBySubject[row.id] ?: 0,

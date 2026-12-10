@@ -11,27 +11,44 @@ import com.studyplace.api.submodules.lessons.schemas.LessonDetailResponse
 import com.studyplace.api.submodules.lessons.schemas.LessonSummaryDto
 import com.studyplace.api.submodules.lessons.schemas.SaveLessonBlocksRequest
 import com.studyplace.api.submodules.lessons.schemas.UpdateLessonRequest
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 class LessonService(
     private val lessonRepository: LessonRepository,
     private val attachmentRepository: AttachmentRepository,
 ) {
-    suspend fun getDetail(auth: AuthenticatedContext, lessonId: Long): LessonDetailResponse {
-        val lesson = lessonRepository.findById(auth, lessonId)
-            ?: throw NotFoundException("Aula nao encontrada.")
+    suspend fun getDetail(auth: AuthenticatedContext, lessonId: Long): LessonDetailResponse = coroutineScope {
+        val lessonDeferred = async { lessonRepository.findById(auth, lessonId) }
+        val blocksDeferred = async { lessonRepository.listBlocks(auth, lessonId) }
+        val lessonAttachmentsDeferred = async { attachmentRepository.listByLesson(auth, lessonId) }
 
-        val subjectAttachments = attachmentRepository.listBySubject(auth, lesson.subjectId)
-        val attachmentById = subjectAttachments.associateBy { it.id }
-        val blocks = lessonRepository.listBlocks(auth, lessonId).map { block ->
+        val lesson = lessonDeferred.await()
+            ?: throw NotFoundException("Aula nao encontrada.")
+        val rawBlocks = blocksDeferred.await()
+        val lessonAttachments = lessonAttachmentsDeferred.await()
+
+        val lessonAttachmentIds = lessonAttachments.map { it.id }.toSet()
+        val referencedIds = rawBlocks.mapNotNull { it.attachmentId }.toSet()
+        val missingIds = referencedIds - lessonAttachmentIds
+        val extraAttachments = if (missingIds.isNotEmpty()) {
+            attachmentRepository.listByIds(auth, missingIds).ifEmpty {
+                attachmentRepository.listBySubject(auth, lesson.subjectId).filter { it.id in missingIds }
+            }
+        } else {
+            emptyList()
+        }
+
+        val allAttachments = (lessonAttachments + extraAttachments).distinctBy { it.id }
+        val attachmentById = allAttachments.associateBy { it.id }
+        val blocks = rawBlocks.map { block ->
             block.copy(attachment = block.attachmentId?.let(attachmentById::get))
         }
-        val referencedIds = blocks.mapNotNull { it.attachmentId }.toSet()
-        val attachments = subjectAttachments.filter { it.lessonId == lessonId || it.id in referencedIds }
 
-        return LessonDetailResponse(
+        LessonDetailResponse(
             lesson = lesson,
             blocks = blocks,
-            attachments = attachments,
+            attachments = allAttachments,
         )
     }
 
@@ -82,10 +99,7 @@ class LessonService(
         auth: AuthenticatedContext,
         lessonId: Long,
         request: SaveLessonBlocksRequest,
-    ): LessonDetailResponse {
-        val lesson = lessonRepository.findById(auth, lessonId)
-            ?: throw NotFoundException("Aula nao encontrada.")
-
+    ): LessonDetailResponse = coroutineScope {
         val normalizedBlocks = request.blocks.mapIndexed { index, input ->
             val type = input.blockType.trim().lowercase()
             if (type !in VALID_BLOCK_TYPES) {
@@ -94,16 +108,32 @@ class LessonService(
             input.copy(blockType = type, position = index)
         }
 
-        val saved = lessonRepository.replaceBlocks(auth, lessonId, normalizedBlocks)
-        val subjectAttachments = attachmentRepository.listBySubject(auth, lesson.subjectId)
-        val attachmentById = subjectAttachments.associateBy { it.id }
-        val referencedIds = saved.mapNotNull { it.attachmentId }.toSet()
-        val attachments = subjectAttachments.filter { it.lessonId == lessonId || it.id in referencedIds }
+        val lesson = lessonRepository.findById(auth, lessonId)
+            ?: throw NotFoundException("Aula nao encontrada.")
 
-        return LessonDetailResponse(
+        val savedDeferred = async { lessonRepository.replaceBlocks(auth, lessonId, normalizedBlocks) }
+        val lessonAttachmentsDeferred = async { attachmentRepository.listByLesson(auth, lessonId) }
+
+        val saved = savedDeferred.await()
+        val lessonAttachments = lessonAttachmentsDeferred.await()
+        val lessonAttachmentIds = lessonAttachments.map { it.id }.toSet()
+        val referencedIds = saved.mapNotNull { it.attachmentId }.toSet()
+        val missingIds = referencedIds - lessonAttachmentIds
+        val extraAttachments = if (missingIds.isNotEmpty()) {
+            attachmentRepository.listByIds(auth, missingIds).ifEmpty {
+                attachmentRepository.listBySubject(auth, lesson.subjectId).filter { it.id in missingIds }
+            }
+        } else {
+            emptyList()
+        }
+
+        val allAttachments = (lessonAttachments + extraAttachments).distinctBy { it.id }
+        val attachmentById = allAttachments.associateBy { it.id }
+
+        LessonDetailResponse(
             lesson = lesson,
             blocks = saved.map { block -> block.copy(attachment = block.attachmentId?.let(attachmentById::get)) },
-            attachments = attachments,
+            attachments = allAttachments,
         )
     }
 
